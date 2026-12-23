@@ -20,6 +20,18 @@ use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWit
 
 declare_id!("EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y");
 
+// Embedded contact information for security researchers (https://github.com/neodyme-labs/solana-security-txt).
+#[cfg(not(feature = "no-entrypoint"))]
+solana_security_txt::security_txt! {
+    name: "zPOOL",
+    project_url: "https://www.zpool.fun",
+    contacts: "link:https://github.com/thedevoorsol/zPOOL/security/advisories/new",
+    policy: "https://github.com/thedevoorsol/zPOOL/blob/main/SECURITY.md",
+    preferred_languages: "en",
+    source_code: "https://github.com/thedevoorsol/zPOOL",
+    auditors: "Circuits and trusted setup: Privacy Cash audits (unchanged artifacts). Program custody changes: not yet audited."
+}
+
 pub mod errors;
 pub mod groth16;
 pub mod merkle_tree;

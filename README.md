@@ -16,7 +16,8 @@ It works for every SPL and Token-2022 mint. If a coin has no pool yet, anyone op
 | | |
 |---|---|
 | Program (mainnet) | `EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y` |
-| Program hash | `a3b8ee8f1590a6f1cdba11c7e52b96e493e5fa0fc96f934039990edfcbcc94b9` |
+| Token (CA) | `Db8DvYcVa9hHDvZmXwKaycwTZhQG6Yw7L3Dcve1vxxxx` |
+| Verified build hash | `b3ddf69bf792e79e196db4649224ae44276551e7dfcde93babfe8536921faba6` |
 | App | https://www.zpool.fun |
 | Design | Tornado Nova style joinsplit, Groth16 on BN254, Poseidon Merkle tree of height 26 |
 | Lineage | Fork of [Privacy Cash](https://github.com/Privacy-Cash/privacy-cash), circuits and trusted setup unchanged |
@@ -103,17 +104,27 @@ deposits, pays privately to a second user, and withdraws to a never-funded walle
 
 ## Verify the on-chain program
 
-The deployed program is `program/` built for SBPF v3 (mainnet stopped accepting older formats with SIMD-0500):
+The deployed program is the deterministic build of `program/` made with
+[`solana-verify`](https://github.com/Ellipsis-Labs/solana-verifiable-build) for SBPF v3 (mainnet stopped accepting
+older formats with SIMD-0500). Reproduce and compare:
 
 ```
-cd program && cargo build-sbf --arch v3        # cargo-build-sbf 4.1.0, platform-tools v1.54
+cd program && solana-verify build --library-name shieldpool --arch v3 --base-image solanafoundation/solana-verifiable-build:4.1.0
 solana-verify get-executable-hash target/deploy/shieldpool.so
 solana-verify get-program-hash -um EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y
 ```
 
-Both print `a3b8ee8f1590a6f1cdba11c7e52b96e493e5fa0fc96f934039990edfcbcc94b9` with that toolchain. `light-hasher` is
-vendored under `program/vendor/` with a small patch so it compiles with static syscalls. A remote verified build
-(OtterSec) has not been submitted for this deployment yet.
+Both print `b3ddf69bf792e79e196db4649224ae44276551e7dfcde93babfe8536921faba6`. Remote verification against this
+repository:
+
+```
+solana-verify verify-from-repo -um --program-id EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y \
+  https://github.com/thedevoorsol/zPOOL --library-name shieldpool --mount-path program \
+  --arch v3 --base-image solanafoundation/solana-verifiable-build:4.1.0
+```
+
+`light-hasher` is vendored under `program/vendor/` with a small patch so it compiles with static syscalls. The program
+embeds a `security.txt`; see `SECURITY.md` for how to report a vulnerability.
 
 The first deployment (`7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF`) was closed on 2026-10-07 and cannot be reopened;
 this program ID replaces it.
