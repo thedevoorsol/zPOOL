@@ -6,13 +6,13 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-shieldpool = "7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF"
+shieldpool = "EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y"
 
 [programs.devnet]
-shieldpool = "7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF"
+shieldpool = "EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y"
 
 [programs.mainnet]
-shieldpool = "7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF"
+shieldpool = "EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y"
 
 [provider]
 cluster = "localnet"

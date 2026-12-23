@@ -15,8 +15,8 @@ It works for every SPL and Token-2022 mint. If a coin has no pool yet, anyone op
 
 | | |
 |---|---|
-| Program (mainnet) | `7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF` |
-| Verified build hash | `435fb7ad7b31f1b7d3981dbfc8924247259bcfc8d2cf1f3510b4ca163992f444` |
+| Program (mainnet) | `EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y` |
+| Program hash | `a3b8ee8f1590a6f1cdba11c7e52b96e493e5fa0fc96f934039990edfcbcc94b9` |
 | App | https://www.zpool.fun |
 | Design | Tornado Nova style joinsplit, Groth16 on BN254, Poseidon Merkle tree of height 26 |
 | Lineage | Fork of [Privacy Cash](https://github.com/Privacy-Cash/privacy-cash), circuits and trusted setup unchanged |
@@ -48,59 +48,29 @@ note to yourself. The relayer submits it. The chain sees two new commitments and
 recipient's token account, and pays gas, so the recipient wallet needs nothing and is never a signer.
 
 **What stays public.** The amounts entering and leaving each vault and the wallets at those two doors, which token
-a transaction touches, and timing. Everything between the doors is hidden: a wallet that shields 1,000 and pays
-250 to three people shows up on chain as one 1,000 deposit and three relayer-signed transactions that carry no
-sender, no receiver and no amount. There is no on-chain path from the depositing wallet to whoever withdraws.
-
-The doors are where an observer can still guess. If someone withdraws exactly 250 to a fresh wallet ten minutes
-after a 1,000 deposit into a quiet pool, timing and amount make the link easy to suspect. Withdraw amounts that
-do not match a deposit, do not rush, and the guess weakens with every other person using the pool.
-
-## Pool addresses
-
-Every token has one vault: the associated token account of the program's config PDA for that mint. Explorers and
-trading terminals count a vault as an ordinary holder, so labelling the owner below as "zPOOL" catches every pool,
-including ones opened later.
-
-| | |
-|---|---|
-| Vault owner, every token | `C8QRkGNDYxKRZaMhGYCFgjehTzCGbmQ1Y9PQbbHU752o` |
-| SOL vault | `2CiiYUTahmecBs6c2SwKpRCcvWsaoxQD72kjgni5ZNS4` |
-| USDC vault | `8khxAMf6BpLd1c4HqWBrNZfLryzmBcywE4nUtkvjwrQY` |
-| ZCAT vault | `HwrF7f1zzwn4CneDonmJBCGofTqvRiyWk9f3y7YnM8Px` |
-| Any other token | associated token account of the vault owner for that mint (`vaultAta()` in `sdk/src/program.ts`) |
-
-Opening a pool costs about 0.048 SOL of rent for the Merkle tree and the vault, paid once by whoever opens it.
-That rent is locked: the program has no instruction that closes a tree or a vault, so nobody, the maintainers
-included, can shut a pool or reclaim its rent without an upgrade.
+a transaction touches, and timing. Everything between the doors is hidden. Privacy at the doors grows with the
+number of people using a pool.
 
 ## Fees
 
 Set on chain in the program's global config and readable at the relayer's `/config`:
 
-- shield: 0.5% of the amount, deducted from the deposit. For a Token-2022 mint with its own transfer fee, that
-  fee comes off first: the amount you enter is what leaves your wallet, so shielding a full balance always works.
-- unshield: 0.5% of the amount, with a floor worth about 0.003 SOL in the token (the relayer's gas plus the rent of
-  the recipient's token account and the two nullifier accounts). SOL pools pay 0.5% + 0.002 SOL.
-- private payment: a **flat** fee worth about 0.002 SOL, paid in the pool's token at market price and identical for
-  every send in that pool at a given time. It is flat on purpose: a percentage fee on a private send would be
-  visible on chain and would give the amount away (fee / rate = amount). A flat fee says nothing about the amount.
+- shield: 0.5% of the amount, deducted from the deposit
+- unshield: 0.5% of the amount (+0.002 SOL on SOL pools, which covers the relayer's rent for nullifier accounts)
+- private payment: 0.3%
 
-The relayer prices tokens through Jupiter and refuses to relay for a token it cannot price (a token with no market
-would otherwise be a free way to drain its gas). Shielding is always possible; only the gasless operations need a
-price. The fee recipient is enforced by the program, not by the relayer, so it cannot be bypassed by self-relaying.
+The fee recipient is enforced by the program, not by the relayer, so it cannot be bypassed by self-relaying.
 
 ## Repository
 
 ```
-program/   Anchor program `shieldpool` (Rust). target/idl/shieldpool.json is the IDL the clients use.
+program/   Anchor program `shieldpool` (Rust). target/idl/shieldpool.json is the IDL clients use.
 circuits/  transaction2.{wasm,zkey}, verifyingkey2.json, circom sources, ceremony record (unchanged upstream)
-sdk/       TypeScript client: keys, notes, Merkle tree, prover (snarkjs), program bindings, ShieldPool
+sdk/       TypeScript client: keys, notes, Merkle tree, prover (snarkjs, browser + node), program bindings
 relayer/   indexer + relayer service (Node 24, SQLite built in), pays gas for withdrawals and private payments
-scripts/   e2e.ts: full round trip with two keypairs; init-mainnet.ts and set-fees.ts: one-time protocol config
+app/       the web app (Vite + React + wallet-standard)
+scripts/   e2e.ts (keypair round trip), browser-e2e.ts (headless Chromium through the real UI), admin helpers
 ```
-
-The web app that fronts this at https://www.zpool.fun is a thin client over `sdk/` and is not part of this repository.
 
 ### Changes from Privacy Cash
 
@@ -125,31 +95,28 @@ solana-test-validator --reset --limit-ledger-size 100000000 \
 cd program && anchor build && solana program deploy target/deploy/shieldpool.so --program-id <keypair> --url http://127.0.0.1:8899
 RPC_URL=http://127.0.0.1:8899 RELAYER_KEYPAIR=<relayer.json> DB_PATH=./relayer.sqlite CHAIN=solana:localnet npm run relayer
 RPC_URL=http://127.0.0.1:8899 RELAYER_URL=http://127.0.0.1:8787 KEYS_DIR=<dir with deployer.json + relayer.json> npm run e2e
+cd app && cp .env.example .env.local && npm run dev
 ```
 
-`npm run e2e` initializes the program, opens pools for a legacy SPL mint, a Token-2022 mint with a 1% transfer fee
-and native SOL, then for each: deposits 1000, pays 250 privately to a second user, has that user withdraw 100 to a
-never-funded wallet, and checks every balance and the protocol fee account. It prints `E2E OK` when all of it holds.
+`npm run e2e` opens pools for a legacy SPL mint, a Token-2022 mint with a 1% transfer fee and native SOL, then
+deposits, pays privately to a second user, and withdraws to a never-funded wallet for each.
 
 ## Verify the on-chain program
 
-The deployed program is the deterministic build of `program/` made with
-[`solana-verify`](https://github.com/Ellipsis-Labs/solana-verifiable-build) (base image
-`solanafoundation/solana-verifiable-build:2.2.20`). Reproduce and compare:
+The deployed program is `program/` built for SBPF v3 (mainnet stopped accepting older formats with SIMD-0500):
 
 ```
-cd program && solana-verify build --library-name shieldpool --base-image solanafoundation/solana-verifiable-build:2.2.20
+cd program && cargo build-sbf --arch v3        # cargo-build-sbf 4.1.0, platform-tools v1.54
 solana-verify get-executable-hash target/deploy/shieldpool.so
-solana-verify get-program-hash -um 7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF
+solana-verify get-program-hash -um EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y
 ```
 
-Both print `435fb7ad7b31f1b7d3981dbfc8924247259bcfc8d2cf1f3510b4ca163992f444`. Remote verification against this
-repository:
+Both print `a3b8ee8f1590a6f1cdba11c7e52b96e493e5fa0fc96f934039990edfcbcc94b9` with that toolchain. `light-hasher` is
+vendored under `program/vendor/` with a small patch so it compiles with static syscalls. A remote verified build
+(OtterSec) has not been submitted for this deployment yet.
 
-```
-solana-verify verify-from-repo -um --program-id 7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF \
-  https://github.com/thedevoorsol/zpool --library-name shieldpool --mount-path program
-```
+The first deployment (`7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF`) was closed on 2026-10-07 and cannot be reopened;
+this program ID replaces it.
 
 ## Security
 

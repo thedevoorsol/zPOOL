@@ -1176,8 +1176,6 @@ dependencies = [
 [[package]]
 name = "light-hasher"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7b8b99f626dbfe0e9731a214e2b2e8990341f5fdb249744661ab7f3029d9859"
 dependencies = [
  "ark-bn254 0.5.0",
  "ark-ff 0.5.0",

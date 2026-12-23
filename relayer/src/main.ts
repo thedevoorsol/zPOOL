@@ -5,6 +5,7 @@
  *  - submits withdrawals and in-pool payments on behalf of users (pays gas, pre-creates token accounts)
  *  - per pool keeps a fee token account and an address lookup table so wallet-signed deposits fit in a v0 tx
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { BorshCoder, EventParser } from '@coral-xyz/anchor';
@@ -53,7 +54,7 @@ import { MerkleTree } from '../../sdk/src/merkle';
 import { IDL, PROGRAM_ID, ata, computeBudgetIx, fetchGlobalConfig, getProgram, hookAccounts, nullifierAccounts, pdaGlobalConfig, pdaPoolTree, pdaSolTree, pdaTreeToken, transactSolIx, transactSplIx, vaultAta } from '../../sdk/src/program';
 import type { OnchainProof } from '../../sdk/src/prover';
 import { SOL_MINT } from '../../sdk/src/utxo';
-import { Db, type PoolRow } from './db.ts';
+import { Db, type PoolRow, type ScheduledRow } from './db.ts';
 import { displayNames, flatFeeInToken, imageFromUri, refreshPrices, searchTokens, tokensByMint, usdPrice } from './tokens.ts';
 
 const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8899';
@@ -93,6 +94,17 @@ const relayer = Keypair.fromSecretKey(
 );
 
 const connection = new Connection(RPC_URL, 'confirmed');
+
+/**
+ * A slot the lookup-table program will accept as "recent": it must already be in the SlotHashes sysvar of whichever
+ * bank executes the transaction. With fast finality getSlot('finalized') can be the tip itself, which is not in that
+ * list yet, so read the list and take an entry a few slots back.
+ */
+async function recentSlot(): Promise<number> {
+  const info = await connection.getAccountInfo(new PublicKey('SysvarS1otHashes111111111111111111111111111'), 'confirmed');
+  if (!info || info.data.length < 8 + 40 * 8) return (await connection.getSlot('finalized')) - 8;
+  return Number(info.data.readBigUInt64LE(8 + 40 * 6)); // 7th newest entry: each entry is slot (u64) + hash (32 bytes)
+}
 const kitRpc = createSolanaRpc(RPC_URL);
 let kitSigner: KeyPairSigner | null = null;
 const program = getProgram(connection);
@@ -208,7 +220,7 @@ async function ensureSolPool(): Promise<void> {
   }
   if (!db.pool(SOL_MINT.toBase58())) {
     // lookup table so wallet-signed SOL deposits fit in a v0 transaction
-    const slot = await connection.getSlot('finalized');
+    const slot = await recentSlot();
     const [createIx, altAddr] = AddressLookupTableProgram.createLookupTable({ authority: relayer.publicKey, payer: relayer.publicKey, recentSlot: slot });
     const extendIx = AddressLookupTableProgram.extendLookupTable({
       lookupTable: altAddr,
@@ -253,7 +265,7 @@ async function provisionPool(mint: PublicKey): Promise<PoolRow> {
   const ixs: TransactionInstruction[] = [createAssociatedTokenAccountIdempotentInstruction(relayer.publicKey, feeAta, gc.feeRecipient, mint, tokenProgram)];
   let altAddr = existing?.alt ? new PublicKey(existing.alt) : null;
   if (!altAddr) {
-    const slot = await connection.getSlot('finalized');
+    const slot = await recentSlot();
     const [createIx, address] = AddressLookupTableProgram.createLookupTable({ authority: relayer.publicKey, payer: relayer.publicKey, recentSlot: slot });
     // transfer-hook mints: the hook program and its static extra accounts go in the table too, so wallet-signed
     // deposits on such mints still fit in 1,232 bytes
@@ -384,6 +396,29 @@ async function sendV1(ixs: TransactionInstruction[]): Promise<string> {
   throw lastErr ?? new Error('send failed');
 }
 
+function simReason(err: unknown, logs?: readonly string[] | null): string {
+  return (logs ?? []).filter((l) => /Error|failed|insufficient/i.test(l)).pop()?.replace(/^Program log: /, '') ?? JSON.stringify(err, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+}
+
+/** Build and sign the v1 transaction exactly like sendV1, but only simulate it. Throws with the program's reason. */
+async function simulateV1(ixs: TransactionInstruction[]): Promise<void> {
+  if (!kitSigner) kitSigner = await createKeyPairSignerFromBytes(relayer.secretKey);
+  const signer = kitSigner;
+  const { value: bh } = await kitRpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+  const msg = pipe(
+    createTransactionMessage({ version: 1 }),
+    (m) => setTransactionMessageFeePayerSigner(signer, m),
+    (m) => setTransactionMessageLifetimeUsingBlockhash(bh, m),
+    (m) => appendTransactionMessageInstructions(ixs.map(toKitIx), m),
+    (m) => setTransactionMessageComputeUnitLimit(RELAY_CU_LIMIT, m),
+    (m) => setTransactionMessageLoadedAccountsDataSizeLimit(16_000_000, m),
+    (m) => setTransactionMessageComputeUnitPrice(PRIORITY_MICROLAMPORTS, m as never) as unknown as typeof m,
+  );
+  const wire = getBase64EncodedWireTransaction(await signTransactionMessageWithSigners(msg));
+  const sim = await kitRpc.simulateTransaction(wire, { encoding: 'base64', commitment: 'confirmed' }).send();
+  if (sim.value.err) throw new Error('this delivery would fail on chain: ' + simReason(sim.value.err, sim.value.logs));
+}
+
 async function loadAlt(addr: string): Promise<AddressLookupTableAccount> {
   const cached = altCache.get(addr);
   if (cached) return cached;
@@ -508,7 +543,12 @@ function minFee(kind: 'withdraw' | 'send', pool: PoolRow, amountAbs: bigint): bi
   return fee > floor ? fee : floor;
 }
 
-async function relay(body: RelayBody): Promise<string> {
+/**
+ * Validate, build and submit one relayed transaction.
+ *  - `dryRun`: build and simulate only (used when a delivery is scheduled, so a bad proof is refused up front)
+ *  - `feeAccepted`: the fee was checked when the delivery was scheduled; a later price move must not reject it
+ */
+async function relay(body: RelayBody, opts: { dryRun?: boolean; feeAccepted?: boolean } = {}): Promise<string> {
   const gcNow = await globalConfig();
   if (gcNow) onchainWithdrawBps = gcNow.withdrawalFeeRate;
   const pool = db.pool(body.mint);
@@ -519,8 +559,8 @@ async function relay(body: RelayBody): Promise<string> {
   if (body.kind === 'withdraw' && extAmount >= 0n) throw new Error('withdraw needs a negative extAmount');
   if (body.kind === 'send' && extAmount !== 0n) throw new Error('send needs extAmount 0');
   const amountAbs = extAmount < 0n ? -extAmount : 0n;
-  const required = minFee(body.kind, pool, amountAbs);
-  if (fee < required) throw new Error(`fee too low: need at least ${required}`);
+  const required = opts.feeAccepted ? 0n : minFee(body.kind, pool, amountAbs);
+  if (!opts.feeAccepted && fee < required) throw new Error(`fee too low: need at least ${required}`);
 
   const n = nullifierAccounts(body.proof);
   const infos = await connection.getMultipleAccountsInfo([n.nullifier0, n.nullifier1, n.nullifier2, n.nullifier3]);
@@ -565,6 +605,17 @@ async function relay(body: RelayBody): Promise<string> {
     );
     if (pool.alt) alts = [await loadAlt(pool.alt)];
   }
+  if (opts.dryRun) {
+    if (RELAY_TX_VERSION === 1) await simulateV1(ixs.slice(1));
+    else {
+      const { blockhash } = await connection.getLatestBlockhash('confirmed');
+      const tx = new VersionedTransaction(new TransactionMessage({ payerKey: relayer.publicKey, recentBlockhash: blockhash, instructions: ixs }).compileToV0Message(alts));
+      tx.sign([relayer]);
+      const sim = await connection.simulateTransaction(tx, { commitment: 'confirmed' });
+      if (sim.value.err) throw new Error('this delivery would fail on chain: ' + simReason(sim.value.err, sim.value.logs));
+    }
+    return '';
+  }
   let sig: string;
   if (RELAY_TX_VERSION === 1) {
     sig = await sendV1(ixs.slice(1)); // compute budget instruction is a no-op in v1; limits live in the header
@@ -582,6 +633,88 @@ async function relay(body: RelayBody): Promise<string> {
   const st = await connection.getSignatureStatuses([sig]);
   await indexSignature(sig, st.value[0]?.slot ?? 0);
   return sig;
+}
+
+// ---------------------------------------------------------------- scheduled deliveries
+/**
+ * "Send privately" hides the link between a deposit and its withdrawal by putting time between them. The browser
+ * proves the withdrawal right after the deposit and hands it over; we hold it and submit at a random moment inside
+ * the chosen window. The proof fixes recipient, amount and fee, so holding it gives us no power over the funds:
+ * the worst we can do is not send it, and then the note is still the user's to spend.
+ */
+const SPEEDS: Record<string, { minSec: number; maxSec: number }> = {
+  standard: { minSec: Number(process.env.STANDARD_MIN_SEC ?? 20 * 60), maxSec: Number(process.env.STANDARD_MAX_SEC ?? 60 * 60) },
+  max: { minSec: Number(process.env.MAX_MIN_SEC ?? 6 * 3600), maxSec: Number(process.env.MAX_MAX_SEC ?? 24 * 3600) },
+};
+/** A proof names a Merkle root; the program remembers the last 250. Deliver early once this many leaves were added since. */
+const ROOT_GUARD_LEAVES = Number(process.env.ROOT_GUARD_LEAVES ?? 300);
+const MAX_PENDING = Number(process.env.MAX_PENDING ?? 5000);
+
+function scheduledJson(r: ScheduledRow) {
+  return { id: r.id, mint: r.mint, status: r.status === 'sending' ? 'pending' : r.status, notBefore: r.not_before, signature: r.signature, error: r.error };
+}
+
+async function schedule(body: RelayBody, speed: string): Promise<ScheduledRow> {
+  const win = SPEEDS[speed];
+  if (!win) throw new Error('unknown speed');
+  if (body.kind !== 'withdraw') throw new Error('only withdrawals can be scheduled');
+  if (db.pendingScheduledCount() >= MAX_PENDING) throw new Error('the delivery queue is full, try again later or send now');
+  await relay(body, { dryRun: true }); // fee, nullifiers and the proof itself are checked now, not in a few hours
+  const delay = win.minSec + crypto.randomInt(Math.max(1, win.maxSec - win.minSec + 1));
+  const id = crypto.randomBytes(24).toString('base64url');
+  db.insertScheduled({ id, mint: body.mint, body: JSON.stringify(body), not_before: Date.now() + delay * 1000, leaves_at: db.leafCount(body.mint) });
+  log('scheduled', speed, db.pool(body.mint)?.symbol, `in ${Math.round(delay / 60)} min`);
+  return db.scheduled(id)!;
+}
+
+async function nullifierSpent(body: RelayBody): Promise<string | null> {
+  const n = nullifierAccounts(body.proof);
+  const info = await connection.getAccountInfo(n.nullifier0, 'confirmed');
+  if (!info) return null;
+  const sigs = await connection.getSignaturesForAddress(n.nullifier0, { limit: 1 }, 'confirmed').catch(() => []);
+  return sigs[0]?.signature ?? '';
+}
+
+let schedulerBusy = false;
+async function schedulerTick(): Promise<void> {
+  if (schedulerBusy) return;
+  schedulerBusy = true;
+  try {
+    // a crash between "sending" and the result: decide from the chain, never by sending twice blindly
+    for (const row of db.stuckScheduled()) {
+      const body = JSON.parse(row.body) as RelayBody;
+      const sig = await nullifierSpent(body);
+      if (sig !== null) db.moveScheduled(row.id, 'sending', 'delivered', { signature: sig });
+      else db.moveScheduled(row.id, 'sending', 'pending');
+    }
+    const now = Date.now();
+    for (const row of db.pendingScheduled()) {
+      const rootAging = db.leafCount(row.mint) - row.leaves_at >= ROOT_GUARD_LEAVES;
+      if (row.not_before > now && !rootAging) continue;
+      if (!db.moveScheduled(row.id, 'pending', 'sending')) continue; // cancelled meanwhile
+      const body = JSON.parse(row.body) as RelayBody;
+      try {
+        const sig = await relay(body, { feeAccepted: true });
+        db.moveScheduled(row.id, 'sending', 'delivered', { signature: sig });
+        log('delivered', db.pool(row.mint)?.symbol, rootAging && row.not_before > now ? '(early: busy pool)' : '', sig);
+      } catch (e) {
+        const msg = (e as Error).message;
+        const landed = await nullifierSpent(body).catch(() => null);
+        if (landed !== null) db.moveScheduled(row.id, 'sending', 'delivered', { signature: landed });
+        else if (row.attempts < 3 && /blockhash|expired|timed? ?out|429|fetch failed|ECONNRESET|socket|50[234]/i.test(msg)) {
+          db.moveScheduled(row.id, 'sending', 'pending'); // transient: next tick
+        } else {
+          db.moveScheduled(row.id, 'sending', 'failed', { error: msg.slice(0, 300) });
+          log('delivery failed', row.id.slice(0, 6), msg);
+        }
+      }
+    }
+    db.pruneScheduled();
+  } catch (e) {
+    log('scheduler error', (e as Error).message);
+  } finally {
+    schedulerBusy = false;
+  }
 }
 
 const relayerAtas = new Map<string, PublicKey>();
@@ -641,7 +774,7 @@ const LIMITS: Record<string, { perSec: number; burst: number }> = {
   '*': { perSec: 30, burst: 120 },
 };
 function allow(ip: string, path: string): boolean {
-  const key = path === '/rpc' || path === '/relay' || path === '/tokens/search' ? path : '*';
+  const key = path === '/rpc' || path === '/relay' || path === '/tokens/search' ? path : path === '/schedule' ? '/relay' : '*';
   const lim = LIMITS[key];
   const id = `${key}|${ip}`;
   const now = Date.now();
@@ -765,6 +898,25 @@ async function route(req: http.IncomingMessage, url: URL, res: http.ServerRespon
     const body = (await readJson(req)) as RelayBody;
     return { signature: await relay(body) };
   }
+  if (req.method === 'POST' && p === '/schedule') {
+    const { request, speed } = (await readJson(req)) as { request: RelayBody; speed: string };
+    return scheduledJson(await schedule(request, speed));
+  }
+  if (req.method === 'GET' && p === '/schedule/windows') {
+    res.setHeader('cache-control', 'public, max-age=300');
+    return SPEEDS;
+  }
+  if (p.startsWith('/schedule/')) {
+    // the id is 192 random bits known only to the browser that scheduled the delivery
+    const [id, action] = p.slice('/schedule/'.length).split('/');
+    const row = db.scheduled(id);
+    if (!row) throw Object.assign(new Error('not found'), { status: 404 });
+    if (req.method === 'GET' && !action) return scheduledJson(row);
+    if (req.method === 'POST' && action === 'cancel') {
+      if (!db.moveScheduled(id, 'pending', 'cancelled')) throw new Error(row.status === 'delivered' ? 'already delivered' : 'this delivery is being sent right now');
+      return scheduledJson(db.scheduled(id)!);
+    }
+  }
   if (req.method === 'GET' && p === '/health') return { ok: true, relayer: relayer.publicKey.toBase58(), pools: db.pools().length };
   if (req.method === 'POST' && p === '/rpc') {
     // JSON-RPC passthrough so the browser never needs its own RPC key. Read-only methods + sendTransaction only.
@@ -819,4 +971,5 @@ const server = http.createServer(async (req, res) => {
   setInterval(() => syncFeeRecipient().catch((e) => log('fee recipient sync failed', e.message)), 60_000);
   server.listen(PORT, () => log(`listening on :${PORT}`));
   void indexerLoop();
+  setInterval(() => void schedulerTick(), Number(process.env.SCHEDULER_MS ?? 10_000));
 })();

@@ -31,7 +31,7 @@ import { SOL_MINT, commitment, mintField, newUtxo, nullifier, type Utxo } from '
 export type Progress = { step: string; detail?: string; signature?: string };
 export type ProgressCb = (p: Progress) => void;
 
-export type OwnedNote = Utxo & { index: number; spent: boolean; nullifierHex: string; signature: string; /** set when WE marked it spent (reserved or just relayed); re-verified on the next syncs */ spentAt?: number };
+export type OwnedNote = Utxo & { index: number; spent: boolean; nullifierHex: string; signature: string; /** committed to a scheduled delivery, not yet spent on chain */ held?: boolean; /** set when WE marked it spent (reserved or just relayed); re-verified on the next syncs */ spentAt?: number };
 export type PreparedSend = { mint: PublicKey; amount: bigint; fee: bigint; inputs: OwnedNote[]; createdAt: number; request: import('./relayerApi.js').RelayRequest };
 
 /** Hosted defaults: the public relayer and the circuit files served from zpool.fun (immutable, CDN cached). */
@@ -57,6 +57,29 @@ export class ShieldPool {
   private reserved = new Set<string>();
   private reserve(notes: OwnedNote[]): void { for (const n of notes) { n.spent = true; n.spentAt = Date.now(); this.reserved.add(n.nullifierHex); } }
   private release(notes: OwnedNote[], spentForReal: boolean): void { for (const n of notes) { this.reserved.delete(n.nullifierHex); if (spentForReal) { n.spent = true; n.spentAt = Date.now(); } else { n.spent = false; n.spentAt = undefined; } } }
+  /**
+   * Notes committed to a scheduled delivery (nullifier hex -> hold expiry, unix ms). They are not on chain as spent
+   * yet, so a sync would show them as balance; a hold keeps them out of the balance and out of new proofs until the
+   * delivery lands, fails, is cancelled, or the hold expires.
+   */
+  private holds = new Map<string, number>();
+  hold(nullifierHexes: string[], untilMs: number): void { for (const h of nullifierHexes) this.holds.set(h, untilMs); this.applyHolds(); }
+  unhold(nullifierHexes: string[]): void {
+    for (const h of nullifierHexes) this.holds.delete(h);
+    for (const list of this.notes.values()) for (const n of list) if (nullifierHexes.includes(n.nullifierHex) && n.held) { n.held = false; n.spent = false; n.spentAt = undefined; }
+  }
+  private applyHolds(): void {
+    const now = Date.now();
+    for (const [h, until] of this.holds) if (until < now) this.holds.delete(h);
+    for (const list of this.notes.values()) for (const n of list) {
+      if (this.holds.has(n.nullifierHex)) { if (!n.spent || n.spentAt) { n.spent = true; n.spentAt = undefined; n.held = true; } }
+      else if (n.held) { n.held = false; n.spent = false; }
+    }
+  }
+  /** Value sitting in notes that are held for a scheduled delivery. */
+  heldBalance(mint: PublicKey): bigint {
+    return (this.notes.get(mint.toBase58()) ?? []).filter((n) => n.held).reduce((s, n) => s + n.amount, 0n);
+  }
   private scanned = new Map<string, number>();
   private cfg: RelayerConfig | null = null;
   private transferFees = new Map<string, { at: number; cfg: TransferFeeConfig | null; epoch: bigint }>();
@@ -142,8 +165,16 @@ export class ShieldPool {
   }
 
   // ---------- notes ----------
-  /** Pull new encrypted outputs for a pool, trial-decrypt, refresh spent flags. */
+  private syncLocks = new Map<string, Promise<unknown>>();
+  /** Pull new encrypted outputs for a pool, trial-decrypt, refresh spent flags. Serialized per pool. */
   async sync(mint: PublicKey): Promise<OwnedNote[]> {
+    const key = mint.toBase58();
+    const prev = this.syncLocks.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => this.syncInner(mint));
+    this.syncLocks.set(key, run);
+    try { return await run; } finally { if (this.syncLocks.get(key) === run) this.syncLocks.delete(key); }
+  }
+  private async syncInner(mint: PublicKey): Promise<OwnedNote[]> {
     if (!this.keys) throw new Error('locked');
     const key = mint.toBase58();
     const mine = this.notes.get(key) ?? [];
@@ -157,6 +188,7 @@ export class ShieldPool {
         const u = newUtxo({ amount: dec.amount, blinding: dec.blinding, pubkey: this.keys.utxoPubkey, privkey: this.keys.utxoPrivkey, mint, index: row.index });
         if (bytesToHex(hexToBytes(row.commitment)) !== bytesToHex(bigToBytes(commitment(u)))) continue; // not ours after all
         if (u.amount === 0n) continue;
+        if (mine.some((m) => m.index === row.index)) continue; // already known
         const n = nullifier(u);
         mine.push({ ...u, index: row.index, spent: false, nullifierHex: bytesToHex(bigToBytes(n)), signature: row.signature });
       }
@@ -169,9 +201,17 @@ export class ShieldPool {
     if (unspentCandidates.length) {
       const hexes = unspentCandidates.map((n) => n.nullifierHex);
       const spent = this.spentChecker ? await this.spentChecker(hexes) : (await this.relayer.nullifiers(hexes)).spent;
-      unspentCandidates.forEach((n, i) => { if (spent[i]) { n.spent = true; n.spentAt = undefined; } else if (!n.spentAt || Date.now() - n.spentAt > 45_000) n.spent = false; });
+      unspentCandidates.forEach((n, i) => { if (spent[i]) { n.spent = true; n.spentAt = undefined; n.held = false; this.holds.delete(n.nullifierHex); } else if (!n.spentAt || Date.now() - n.spentAt > 45_000) n.spent = false; });
+    }
+    // held notes: still check the chain (the delivery may have landed), then keep the rest out of the balance
+    const heldNotes = mine.filter((n) => this.holds.has(n.nullifierHex) && !unspentCandidates.includes(n));
+    if (heldNotes.length) {
+      const hexes = heldNotes.map((n) => n.nullifierHex);
+      const spent = this.spentChecker ? await this.spentChecker(hexes) : (await this.relayer.nullifiers(hexes)).spent;
+      heldNotes.forEach((n, i) => { if (spent[i]) { n.spent = true; n.held = false; n.spentAt = undefined; this.holds.delete(n.nullifierHex); } });
     }
     this.notes.set(key, mine);
+    this.applyHolds();
     return mine;
   }
 
@@ -280,22 +320,47 @@ export class ShieldPool {
     return { max, fee, fragmented: total > top, notes: notes.length };
   }
 
-  /** Pick inputs; if the balance is spread over more than two notes, merge notes until two of them cover `needed`. */
-  private async selectInputsMerging(mint: PublicKey, needed: bigint, onProgress?: ProgressCb): Promise<OwnedNote[]> {
+  private selectLock: Promise<unknown> = Promise.resolve();
+  /**
+   * Select and reserve atomically, so two concurrent proofs never pick the same note. Merging (when the balance is
+   * spread over more than two notes) happens OUTSIDE the lock, because it sends a transaction that itself needs it.
+   */
+  private async selectAndReserve(mint: PublicKey, needed: bigint, onProgress?: ProgressCb): Promise<OwnedNote[]> {
     for (let round = 0; round < 6; round++) {
+      const run = this.selectLock.catch(() => undefined).then(async () => { await this.sync(mint); const ins = this.selectInputs(mint, needed); this.reserve(ins); return ins; });
+      this.selectLock = run;
       try {
-        return this.selectInputs(mint, needed);
+        return await run;
       } catch (e) {
         if (!(e as { fragmented?: boolean }).fragmented) throw e;
+        // Before spending a single merge fee, make sure merging can actually reach the amount.
+        const plan = this.mergePlan(this.unspent(mint).map((n) => n.amount), await this.sendFee(mint), needed);
+        if (!plan.feasible) throw Object.assign(new Error('amount plus fee exceeds what one send can gather from your notes (each merge costs one flat fee); try a smaller amount'), { max: plan.max });
         onProgress?.({ step: 'merging notes', detail: `your balance is in ${this.unspent(mint).length} notes; merging two (one flat fee)` });
         await this.consolidate(mint);
         await new Promise((r) => setTimeout(r, 1500));
-        await this.sync(mint);
       }
     }
     throw new Error('could not gather enough notes; try a smaller amount');
   }
-
+  /**
+   * Simulate merging the two largest notes (each merge costs `fee`) until two notes cover `needed`.
+   * `max` is the most the two largest notes could ever hold along the way (before the send fee).
+   */
+  private mergePlan(amounts: bigint[], fee: bigint, needed: bigint): { feasible: boolean; merges: number; max: bigint } {
+    const a = [...amounts].sort((x, y) => (x > y ? -1 : x < y ? 1 : 0));
+    let max = 0n;
+    for (let merges = 0; merges < 6; merges++) {
+      const top = (a[0] ?? 0n) + (a[1] ?? 0n);
+      if (top > max) max = top;
+      if (top >= needed) return { feasible: true, merges, max };
+      if (a.length <= 2) break;
+      const merged = a[0] + a[1] - fee;
+      if (merged <= 0n) break;
+      a.splice(0, 2); a.push(merged); a.sort((x, y) => (x > y ? -1 : x < y ? 1 : 0));
+    }
+    return { feasible: false, merges: 0, max };
+  }
   // ---------- token transfer fees (Token-2022) ----------
   /** The mint's own transfer fee on `amount` (0 for SPL and fee-less mints). Cached for a minute. */
   async tokenTransferFee(mint: PublicKey, amount: bigint): Promise<bigint> {
@@ -529,9 +594,7 @@ export class ShieldPool {
     if (!this.keys) throw new Error('locked');
     const cfg = await this.config();
     const fee = await this.withdrawFee(mint, amount);
-    await this.sync(mint);
-    const inputs = await this.selectInputsMerging(mint, amount + fee, onProgress);
-    this.reserve(inputs);
+    const inputs = await this.selectAndReserve(mint, amount + fee, onProgress);
     try {
     const inSum = inputs.reduce((s, n) => s + n.amount, 0n);
     const change = newUtxo({ amount: inSum - amount - fee, pubkey: this.keys.utxoPubkey, privkey: this.keys.utxoPrivkey, mint });
@@ -548,7 +611,7 @@ export class ShieldPool {
       feeRecipient: mint.equals(SOL_MINT) ? new PublicKey(cfg.feeRecipient) : ata(new PublicKey(cfg.feeRecipient), mint, new PublicKey((await this.requirePool(mint)).tokenProgram)),
     });
     onProgress?.({ step: 'relaying', detail: 'relayer is submitting' });
-    const { signature } = await this.relayer.relay({
+    const signature = await this.relayOrRecover({
       kind: 'withdraw',
       mint: mint.toBase58(),
       proof,
@@ -571,9 +634,7 @@ export class ShieldPool {
     const cfg = await this.config();
     const to = parseShieldedAddress(toShielded);
     const fee = await this.sendFee(mint, amount);
-    await this.sync(mint);
-    const inputs = await this.selectInputsMerging(mint, amount + fee, onProgress);
-    this.reserve(inputs);
+    const inputs = await this.selectAndReserve(mint, amount + fee, onProgress);
     try {
     const inSum = inputs.reduce((s, n) => s + n.amount, 0n);
     const pay = newUtxo({ amount, pubkey: to.utxoPubkey, mint });
@@ -593,7 +654,7 @@ export class ShieldPool {
       feeRecipient,
     });
     onProgress?.({ step: 'relaying', detail: 'relayer is submitting' });
-    const { signature } = await this.relayer.relay({
+    const signature = await this.relayOrRecover({
       kind: 'send',
       mint: mint.toBase58(),
       proof,
@@ -616,9 +677,7 @@ export class ShieldPool {
     const cfg = await this.config();
     const to = parseShieldedAddress(toShielded);
     const fee = await this.sendFee(mint, amount);
-    await this.sync(mint);
-    const inputs = await this.selectInputsMerging(mint, amount + fee, onProgress);
-    this.reserve(inputs); // from here nobody else can pick these notes
+    const inputs = await this.selectAndReserve(mint, amount + fee, onProgress); // atomic: nobody else can pick these notes
     let built: Awaited<ReturnType<ShieldPool['buildProof']>>;
     try {
       const inSum = inputs.reduce((s, n) => s + n.amount, 0n);
@@ -639,10 +698,64 @@ export class ShieldPool {
       request: { kind: 'send', mint: mint.toBase58(), proof, extAmount: '0', fee: fee.toString(), recipient: mint.equals(SOL_MINT) ? cfg.relayer : cfg.feeRecipient, encryptedOutput1: Buffer.from(enc1).toString('base64'), encryptedOutput2: Buffer.from(enc2).toString('base64') },
     };
   }
+  /**
+   * The largest withdrawal a note (or balance) of `value` can pay for: amount + fee(amount) <= value.
+   * Used to size the delivery of a "send privately" before the deposit exists.
+   */
+  async maxWithdrawFrom(mint: PublicKey, value: bigint): Promise<{ amount: bigint; fee: bigint }> {
+    let fee = 0n;
+    let max = value;
+    for (let i = 0; i < 6 && max > 0n; i++) { fee = await this.withdrawFee(mint, max); max = value - fee; }
+    for (let i = 0; i < 1000 && max > 0n; i++) { fee = await this.withdrawFee(mint, max); if (max + fee <= value) break; max -= 1n; }
+    return { amount: max > 0n ? max : 0n, fee };
+  }
+
+  /** A withdrawal proven now; submit it with submitPrepared() or hand it to the relayer with scheduleWithdraw(). */
+  async prepareWithdraw(mint: PublicKey, amount: bigint, recipient: PublicKey, onProgress?: ProgressCb): Promise<PreparedSend> {
+    if (!this.keys) throw new Error('locked');
+    const cfg = await this.config();
+    const fee = await this.withdrawFee(mint, amount);
+    const inputs = await this.selectAndReserve(mint, amount + fee, onProgress);
+    try {
+      const inSum = inputs.reduce((s, n) => s + n.amount, 0n);
+      const change = newUtxo({ amount: inSum - amount - fee, pubkey: this.keys.utxoPubkey, privkey: this.keys.utxoPrivkey, mint });
+      const dummy = newUtxo({ amount: 0n, pubkey: this.keys.utxoPubkey, privkey: this.keys.utxoPrivkey, mint });
+      const isSol = mint.equals(SOL_MINT);
+      const tokenProgram = isSol ? SOL_MINT : new PublicKey((await this.requirePool(mint)).tokenProgram);
+      onProgress?.({ step: 'proving', detail: 'generating zero-knowledge proof' });
+      const { proof, enc1, enc2 } = await this.buildProof({
+        mint, inputs, outputs: [change, dummy], outputEncPubs: [this.keys.encPub, this.keys.encPub], extAmount: -amount, fee,
+        recipient: isSol ? recipient : ata(recipient, mint, tokenProgram),
+        feeRecipient: isSol ? new PublicKey(cfg.feeRecipient) : ata(new PublicKey(cfg.feeRecipient), mint, tokenProgram),
+      });
+      return {
+        mint, amount, fee, inputs, createdAt: Date.now(),
+        request: { kind: 'withdraw', mint: mint.toBase58(), proof, extAmount: (-amount).toString(), fee: fee.toString(), recipient: recipient.toBase58(), encryptedOutput1: Buffer.from(enc1).toString('base64'), encryptedOutput2: Buffer.from(enc2).toString('base64') },
+      };
+    } catch (e) { this.release(inputs, false); throw e; }
+  }
+
+  /**
+   * Hand a prepared withdrawal to the relayer for delivery at a random time inside the speed's window.
+   * The relayer simulates it first, so a bad proof fails here. The inputs stay held (out of the balance) until then.
+   */
+  async scheduleWithdraw(p: PreparedSend, speed: import('./relayerApi.js').DeliverySpeed): Promise<{ delivery: import('./relayerApi.js').ScheduledDelivery; nullifiers: string[] }> {
+    try {
+      const delivery = await this.relayer.schedule(p.request, speed);
+      const nullifiers = p.inputs.map((n) => n.nullifierHex);
+      for (const n of p.inputs) this.reserved.delete(n.nullifierHex);
+      this.hold(nullifiers, delivery.notBefore + 6 * 3600_000);
+      return { delivery, nullifiers };
+    } catch (e) {
+      this.release(p.inputs, false);
+      throw e;
+    }
+  }
+
   async submitPrepared(p: PreparedSend, onProgress?: ProgressCb): Promise<string> {
     onProgress?.({ step: 'relaying', detail: 'relayer is submitting' });
     try {
-      const { signature } = await this.relayer.relay(p.request);
+      const signature = await this.relayOrRecover(p.request);
       await this.assertLanded(signature);
       this.release(p.inputs, true);
       onProgress?.({ step: 'confirmed', signature });
@@ -655,6 +768,46 @@ export class ShieldPool {
   /** Drop a prepared payment without sending it (releases its inputs). */
   cancelPrepared(p: PreparedSend): void { this.release(p.inputs, false); }
   /** The relayer confirms before answering; still verify the transaction did not fail on chain. */
+  /**
+   * Submit through the relayer. A transient HTTP/network failure (edge 502/503/504, dropped connection) does not mean the
+   * transaction did not land: the relayer may have signed and sent it already. In that case we watch the first input's
+   * nullifier PDA; once it exists the transaction succeeded and its signature is recovered from the PDA's history.
+   * Only if the nullifier stays unspent is the request retried once (a duplicate would just fail on chain).
+   */
+  private async relayOrRecover(request: import('./relayerApi.js').RelayRequest): Promise<string> {
+    const pda = nullifierAccounts(request.proof).nullifier0;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return (await this.relayer.relay(request)).signature;
+      } catch (e) {
+        lastErr = e;
+        const msg = String((e as Error).message ?? e);
+        const transient = /\b50[234]\b|upstream|fetch failed|network|timed? ?out|ECONNRESET|socket/i.test(msg);
+        if (!transient) throw e;
+        const sig = await this.recoverLanded(pda, attempt === 0 ? 25_000 : 12_000);
+        if (sig) return sig;
+      }
+    }
+    throw lastErr;
+  }
+  private async recoverLanded(pda: PublicKey, timeoutMs: number): Promise<string | null> {
+    const until = Date.now() + timeoutMs;
+    while (Date.now() < until) {
+      const info = await this.connection.getAccountInfo(pda, 'confirmed').catch(() => null);
+      if (info) {
+        for (let i = 0; i < 10; i++) {
+          const sigs = await this.connection.getSignaturesForAddress(pda, { limit: 1 }, 'confirmed').catch(() => []);
+          if (sigs[0]?.signature) return sigs[0].signature;
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        return null;
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    return null;
+  }
+
   private async assertLanded(signature: string): Promise<void> {
     for (let i = 0; i < 20; i++) {
       const st = (await this.connection.getSignatureStatuses([signature])).value[0];

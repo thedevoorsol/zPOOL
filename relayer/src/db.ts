@@ -16,6 +16,9 @@ export type PoolRow = {
 };
 export type LeafRow = { mint: string; idx: number; commitment: string; encrypted: string; signature: string; slot: number };
 
+/** A withdrawal proven by the user ahead of time, held until `not_before` (unix ms) so deposit and delivery do not line up. */
+export type ScheduledRow = { id: string; mint: string; body: string; not_before: number; leaves_at: number; status: 'pending' | 'sending' | 'delivered' | 'failed' | 'cancelled'; signature: string | null; error: string | null; created: number; attempts: number };
+
 export class Db {
   readonly db: DatabaseSync;
   constructor(path: string) {
@@ -25,6 +28,8 @@ export class Db {
       CREATE TABLE IF NOT EXISTS leaves (mint TEXT, idx INTEGER, commitment TEXT, encrypted TEXT, signature TEXT, slot INTEGER, PRIMARY KEY (mint, idx));
       CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), last_signature TEXT, last_slot INTEGER);
       CREATE TABLE IF NOT EXISTS seen (signature TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS scheduled (id TEXT PRIMARY KEY, mint TEXT, body TEXT, not_before INTEGER, leaves_at INTEGER, status TEXT, signature TEXT, error TEXT, created INTEGER, attempts INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled (status, not_before);
     `);
   }
   pools(): PoolRow[] {
@@ -68,5 +73,31 @@ export class Db {
   }
   markSeen(sig: string): void {
     this.db.prepare('INSERT OR IGNORE INTO seen (signature) VALUES (?)').run(sig);
+  }
+  // ---- scheduled deliveries
+  insertScheduled(r: Pick<ScheduledRow, 'id' | 'mint' | 'body' | 'not_before' | 'leaves_at'>): void {
+    this.db.prepare("INSERT INTO scheduled (id, mint, body, not_before, leaves_at, status, created) VALUES (?,?,?,?,?,'pending',?)").run(r.id, r.mint, r.body, r.not_before, r.leaves_at, Date.now());
+  }
+  scheduled(id: string): ScheduledRow | null {
+    return (this.db.prepare('SELECT * FROM scheduled WHERE id = ?').get(id) as ScheduledRow | undefined) ?? null;
+  }
+  pendingScheduled(): ScheduledRow[] {
+    return this.db.prepare("SELECT * FROM scheduled WHERE status = 'pending' ORDER BY not_before").all() as ScheduledRow[];
+  }
+  pendingScheduledCount(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM scheduled WHERE status = 'pending'").get() as { n: number }).n;
+  }
+  /** Move a row between states only if it is still in `from` (a cancel and the sender never both win). */
+  moveScheduled(id: string, from: ScheduledRow['status'], to: ScheduledRow['status'], extra: { signature?: string | null; error?: string | null } = {}): boolean {
+    const r = this.db.prepare('UPDATE scheduled SET status = ?, signature = COALESCE(?, signature), error = ?, attempts = attempts + ? WHERE id = ? AND status = ?').run(to, extra.signature ?? null, extra.error ?? null, to === 'sending' ? 1 : 0, id, from);
+    return Number(r.changes) > 0;
+  }
+  /** Rows left in 'sending' by a crash: their transaction may or may not have landed; the sender re-checks the nullifier. */
+  stuckScheduled(): ScheduledRow[] {
+    return this.db.prepare("SELECT * FROM scheduled WHERE status = 'sending'").all() as ScheduledRow[];
+  }
+  /** Drop the proof of finished deliveries after a week: nothing needs it any more. */
+  pruneScheduled(): void {
+    this.db.prepare("UPDATE scheduled SET body = '' WHERE status IN ('delivered','failed','cancelled') AND created < ?").run(Date.now() - 7 * 86400_000);
   }
 }

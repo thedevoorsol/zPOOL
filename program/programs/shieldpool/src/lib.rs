@@ -18,7 +18,7 @@ use light_hasher::Poseidon;
 use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 
-declare_id!("7Bts9gjMRYG577hbipnAZMuEiBWnGy4SwkqN8TjRpuVF");
+declare_id!("EfivvEuBcuydSctvLpe3q436nFQnpp3jztQrJJrjUd1y");
 
 pub mod errors;
 pub mod groth16;

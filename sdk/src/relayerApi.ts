@@ -47,6 +47,10 @@ export type RelayRequest = {
   encryptedOutput2: string; // base64
 };
 
+/** A withdrawal the relayer holds and submits later. `status` moves pending -> delivered | failed | cancelled. */
+export type ScheduledDelivery = { id: string; mint: string; status: 'pending' | 'delivered' | 'failed' | 'cancelled'; notBefore: number; signature: string | null; error: string | null };
+export type DeliverySpeed = 'standard' | 'max';
+
 export class RelayerApi {
   constructor(readonly baseUrl: string) {}
 
@@ -96,6 +100,19 @@ export class RelayerApi {
   }
   relay(req: RelayRequest): Promise<{ signature: string }> {
     return this.post('/relay', req);
+  }
+  /** hand over a proven withdrawal to be submitted at a random time inside the speed's window */
+  schedule(request: RelayRequest, speed: DeliverySpeed): Promise<ScheduledDelivery> {
+    return this.post('/schedule', { request, speed });
+  }
+  scheduled(id: string): Promise<ScheduledDelivery> {
+    return this.get(`/schedule/${id}`);
+  }
+  cancelScheduled(id: string): Promise<ScheduledDelivery> {
+    return this.post(`/schedule/${id}/cancel`, {});
+  }
+  scheduleWindows(): Promise<Record<DeliverySpeed, { minSec: number; maxSec: number }>> {
+    return this.get('/schedule/windows');
   }
   /** ask the relayer to set up its side of a pool (fee ATA + lookup table) once the on-chain pool exists */
   registerPool(mint: string): Promise<PoolInfo> {
